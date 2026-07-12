@@ -165,6 +165,8 @@ MonoBehaviour:
   m_EditorClassIdentifier: Repro::Repro.SkeletonSpawnerAuthoring
   SkeletonPrefab: {fileID: 4474083722650852967, guid: 6f2a55bd7c128544f822c8c647a2991f, type: 3}
   PerFrame: 3
+  MaxTotal: 40
+  SpawnMode: 1
 --- !u!4 &1744804227
 Transform:
   m_ObjectHideFlags: 0
