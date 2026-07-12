@@ -11,6 +11,14 @@ namespace Repro
         public Entity Prefab;
         public int    PerFrame;
         public int    MaxTotal;
+
+        // 0 = spawn from PresentationSystemGroup (after TransformSystemGroup).
+        // 1 = spawn from SimulationSystemGroup BEFORE TransformSystemGroup (the timing the Latios docs/maintainer
+        //     recommend so ForceInitializeUninitializedOptimizedSkeletonsSystem can initialize the skeleton).
+        // On stock Latios BOTH modes crash: a runtime-instantiated skeleton is not bound (no DependentSkinnedMesh)
+        // until the render sync point in PresentationSystemGroup, so ForceInit (which runs inside TransformSystemGroup
+        // and requires DependentSkinnedMesh) never matches it on the spawn frame.
+        public int SpawnMode;
     }
 
     // Authoring placed in a SubScene. `SkeletonPrefab` is a GameObject prefab of a rigged model with
@@ -26,6 +34,10 @@ namespace Repro
         [Tooltip("Stop after this many so the scene does not grow unbounded (only relevant once the bug is fixed).")]
         public int MaxTotal = 40;
 
+        [Tooltip("0 = spawn from PresentationSystemGroup (after Transform). 1 = spawn from SimulationSystemGroup BEFORE " +
+                 "TransformSystemGroup (the maintainer-recommended 'safe' timing). Both crash on stock Latios.")]
+        public int SpawnMode = 0;
+
         private class Baker : Baker<SkeletonSpawnerAuthoring>
         {
             public override void Bake(SkeletonSpawnerAuthoring authoring)
@@ -33,10 +45,27 @@ namespace Repro
                 var e = GetEntity(TransformUsageFlags.None);
                 AddComponent(e, new SkeletonSpawner
                 {
-                    Prefab   = GetEntity(authoring.SkeletonPrefab, TransformUsageFlags.Dynamic),
-                    PerFrame = authoring.PerFrame,
-                    MaxTotal = authoring.MaxTotal
+                    Prefab    = GetEntity(authoring.SkeletonPrefab, TransformUsageFlags.Dynamic),
+                    PerFrame  = authoring.PerFrame,
+                    MaxTotal  = authoring.MaxTotal,
+                    SpawnMode = authoring.SpawnMode
                 });
+            }
+        }
+    }
+
+    internal static class SkeletonSpawnHelper
+    {
+        public static void SpawnGrid(ref EntityManager em, in SkeletonSpawner spawner, ref int spawned)
+        {
+            for (int i = 0; i < spawner.PerFrame && spawned < spawner.MaxTotal; i++)
+            {
+                var e = em.Instantiate(spawner.Prefab);
+                // Lay the skeletons out in a grid in front of the camera so they are culled-in (and thus skinned).
+                var x = (spawned % 8 - 4) * 1.1f;
+                var z = spawned / 8 * 1.1f;
+                em.SetComponentData(e, LocalTransform.FromPosition(new float3(x, 0f, z)));
+                spawned++;
             }
         }
     }
@@ -67,19 +96,45 @@ namespace Repro
         {
             if (!SystemAPI.TryGetSingleton<SkeletonSpawner>(out var spawner) || spawner.Prefab == Entity.Null)
                 return;
+            if (spawner.SpawnMode != 0)
+                return;
             if (_spawned >= spawner.MaxTotal)
                 return;
 
             var em = state.EntityManager;
-            for (int i = 0; i < spawner.PerFrame && _spawned < spawner.MaxTotal; i++)
-            {
-                var e = em.Instantiate(spawner.Prefab);
-                // Lay the skeletons out in a grid in front of the camera so they are culled-in (and thus skinned).
-                var x = (_spawned % 8 - 4) * 1.1f;
-                var z = _spawned / 8 * 1.1f;
-                em.SetComponentData(e, LocalTransform.FromPosition(new float3(x, 0f, z)));
-                _spawned++;
-            }
+            SkeletonSpawnHelper.SpawnGrid(ref em, in spawner, ref _spawned);
+        }
+    }
+
+    /// <summary>
+    /// Alternative spawner that runs in SimulationSystemGroup, ordered BEFORE TransformSystemGroup — i.e. the exact
+    /// timing recommended for optimized-skeleton spawning (so that ForceInitializeUninitializedOptimizedSkeletonsSystem,
+    /// which lives inside TransformSystemGroup, can initialize the skeleton).
+    ///
+    /// On stock Latios this STILL crashes identically, because the skeleton is not bound (has no DependentSkinnedMesh)
+    /// until Kinemation's render sync point in PresentationSystemGroup — which is after TransformSystemGroup. ForceInit
+    /// requires DependentSkinnedMesh, so it never matches the freshly-spawned skeleton on the spawn frame, and the
+    /// skeleton is bound + skinned that same frame with a still-compressed OptimizedBoneTransform buffer.
+    /// Enable via SkeletonSpawnerAuthoring.SpawnMode = 1.
+    /// </summary>
+    [WorldSystemFilter(WorldSystemFilterFlags.Default)]
+    [UpdateInGroup(typeof(SimulationSystemGroup))]
+    [UpdateBefore(typeof(TransformSystemGroup))]
+    public partial struct EarlySkeletonSpawnSystem : ISystem
+    {
+        private int _spawned;
+
+        public void OnUpdate(ref SystemState state)
+        {
+            if (!SystemAPI.TryGetSingleton<SkeletonSpawner>(out var spawner) || spawner.Prefab == Entity.Null)
+                return;
+            if (spawner.SpawnMode != 1)
+                return;
+            if (_spawned >= spawner.MaxTotal)
+                return;
+
+            var em = state.EntityManager;
+            SkeletonSpawnHelper.SpawnGrid(ref em, in spawner, ref _spawned);
         }
     }
 }

@@ -42,10 +42,15 @@ yet, so `length / 6 = 8`). They are not a misconfiguration of this project.
 - `Assets/Repro/CharacterDeform.shadergraph` / `.mat` — a URP Lit ShaderGraph with the **Latios Vertex Skinning** node,
   assigned to the model's SkinnedMeshRenderers.
 - `Assets/Repro/HammerSkeleton.prefab` — the model + deform material, baked into an entity prefab.
-- `Assets/Repro/ReproSubScene.unity` — a SubScene holding `SkeletonSpawnerAuthoring` (references the prefab).
-- `Assets/Repro/ReproSpawner.cs` — `RuntimeSkeletonSpawnSystem`: instantiates the prefab from
-  `PresentationSystemGroup` (a small bounded burst), so each skeleton is bound + skinned the same frame, before its
-  buffer is expanded.
+- `Assets/Repro/ReproSubScene.unity` — a SubScene holding `SkeletonSpawnerAuthoring` (references the prefab). Its
+  `SpawnMode` field selects which spawn timing is used (default `1`).
+- `Assets/Repro/ReproSpawner.cs` — two spawners (a small bounded burst each), selected by `SpawnMode`:
+  - `SpawnMode = 0` → `RuntimeSkeletonSpawnSystem`, instantiates from `PresentationSystemGroup` (after `TransformSystemGroup`).
+  - `SpawnMode = 1` → `EarlySkeletonSpawnSystem`, instantiates from `SimulationSystemGroup`,
+    `[UpdateBefore(typeof(TransformSystemGroup))]` — i.e. the spawn timing recommended so
+    `ForceInitializeUninitializedOptimizedSkeletonsSystem` can initialize the skeleton. **Both modes crash.**
+- `Assets/Repro/ForceInitProbeSystem.cs` — a diagnostic that runs at the end of `TransformSystemGroup` (after
+  `ForceInit`) and logs every optimized skeleton that is present but still **unbound** (no `DependentSkinnedMesh`).
 - `Assets/Repro/LatiosBootstrap.cs` — the stock Latios "Unity Transforms — Injection" bootstrap, trimmed to Kinemation.
 
 ## Root cause
@@ -75,3 +80,41 @@ GetOrCreateAndAddUnmanagedSystem<InitializeAnimatedBuffersSystem>();
 ```
 
 With that change this repro spawns and renders all skeletons with **no errors and no crash**.
+
+## Spawning before `TransformSystemGroup` does not avoid it
+
+A natural suggestion is: spawn the skeleton *before* `TransformSystemGroup`, so that
+`ForceInitializeUninitializedOptimizedSkeletonsSystem` (which runs inside `TransformSystemGroup`) initializes it. This
+repro shows that **does not work for runtime-instantiated skeletons** — set `SpawnMode = 1` (the default) and the
+skeleton is instantiated in `SimulationSystemGroup`, `[UpdateBefore(typeof(TransformSystemGroup))]`, yet it still crashes.
+
+The reason is that **spawn timing is not the deciding factor — bind timing is.** `ForceInit`'s job requires a
+`DynamicBuffer<DependentSkinnedMesh>`, and that buffer is not baked — it is added at runtime *binding*
+(`KinemationBindingReactiveSystem`), together with `OptimizedSkeletonTag`. A skeleton instantiated during simulation is
+not bound until the **render** sync point (`StructuralChangePresentationSystemGroup`, after `TransformSystemGroup`), so
+while `TransformSystemGroup` runs it has no `DependentSkinnedMesh` and `ForceInit` cannot match it.
+
+`ForceInitProbeSystem` demonstrates this directly. Running at the **end** of `TransformSystemGroup` (after `ForceInit`),
+it still finds the freshly-spawned skeleton unbound, and the crash follows on the same frame:
+
+```
+[ForceInitProbe @ TransformSystemGroup] 3 optimized skeleton(s) present but UNBOUND (no DependentSkinnedMesh).
+OptimizedBoneTransform.Length=53 (compressed; expanded would be x6). ForceInitializeUninitializedOptimizedSkeletonsSystem
+requires DependentSkinnedMesh, so it does NOT match these. They will bind + skin at the render sync point (after
+TransformSystemGroup) this frame.
+
+Skeleton Entity(105:1) does not have enough bones (8 to skin the mesh requiring 52 bones.
+  at Latios.Kinemation.Systems.SkinningDispatchSystem.GenerateSkinningCommandsJob.ProcessRequests (SkinningDispatchSystem.cs:1024)
+  at Latios.Kinemation.Systems.UpdateSkeletonBoundsSystem.OptimizedBoneBoundsJob.ComputeBufferBounds (UpdateSkeletonBoundsSystem.cs:447)
+```
+
+(`8 = 53 / 6` — the still-compressed buffer.) Expanding the buffer at the render sync point (the fix above) is what
+actually prevents the crash, regardless of spawn timing.
+
+## Branches
+
+- **`crash`** — stock Latios 0.15.9 from OpenUPM. Enter Play mode → hard crash (as above).
+- **`no-crash`** — the same project with the one-line fix applied (Latios embedded under `Packages/`). Enter Play mode →
+  all skeletons render, no errors. `ForceInitProbeSystem` still logs the skeletons as unbound during
+  `TransformSystemGroup` (bind timing is unchanged); they simply get their buffers expanded at the render sync point
+  before skinning.
